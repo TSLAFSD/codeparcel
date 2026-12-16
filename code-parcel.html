@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <!-- 네트워크 요청을 브라우저 수준에서 모두 차단한다. 파일 내용은 이 페이지 밖으로 나가지 않는다. -->
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; worker-src blob:; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'">
 <title>Code Parcel</title>
 <style>
 /* 디자인: 택배 송장. 흰 용지 위에 검정 잉크로 줄을 긋고, 복사한 메시지에는 남색 도장을 찍는다. */
@@ -236,7 +236,7 @@ dialog .acts .note{flex:1;margin:0}
     </div>
     <div class="controls">
       <label class="limit" for="limit"><span><span class="long">한 번에 복사할 </span>최대 글자 수</span>
-        <input id="limit" type="text" inputmode="numeric" autocomplete="off" spellcheck="false" value="10000" aria-describedby="limitNote"><span class="unit">자</span></label>
+        <input id="limit" type="text" inputmode="numeric" autocomplete="off" spellcheck="false" value="100000" aria-describedby="limitNote"><span class="unit">자</span></label>
       <label class="opt" title="base64·16진수처럼 사람이 읽을 수 없는 긴 데이터를 [생략] 표시로 바꿔 보냅니다. 원본 파일은 바뀌지 않습니다."><input type="checkbox" id="omit" autocomplete="off"><span class="sw" aria-hidden="true"></span><span>데이터 생략</span></label>
       <button class="btn primary" id="split" type="button">분할하기</button>
       <button class="btn" id="add" type="button">파일 추가</button>
@@ -306,6 +306,7 @@ dialog .acts .note{flex:1;margin:0}
 
 /* ════════ 1. 텍스트 처리 (화면과 무관한 부분) ════════ */
 
+function parcelEngine() {
 const MIN_BODY = 50;                 // 한 메시지에 들어가야 하는 본문의 최소 글자 수
 const LONG_LINE = 200;               // 이보다 긴 줄은 줄 안쪽의 분할 후보도 기록한다
 const MAX_FILE_BYTES = 30 * 1024 * 1024;
@@ -352,7 +353,15 @@ function* scanGen(text, kind) {
   let tagClosing = false, tagName = '', tagLast = 0;
   let long = false, i = 0, tick = 0;
 
-  const setLong = (from) => { const nl = text.indexOf('\n', from); long = (nl < 0 ? n : nl) - from > LONG_LINE; };
+  // CR만 있는 파일에서도 같은 구간을 매 줄마다 다시 찾지 않는다.
+  let nextLF = -1;
+  const setLong = (from) => {
+    if (nextLF < from) {
+      nextLF = text.indexOf('\n', from);
+      if (nextLF < 0) nextLF = n;
+    }
+    long = nextLF - from > LONG_LINE;
+  };
   setLong(0);
 
   const endLine = (p) => {
@@ -393,7 +402,7 @@ function* scanGen(text, kind) {
   };
 
   while (i < n) {
-    if (++tick === 131072) { tick = 0; yield; }
+    if (++tick === 32768) { tick = 0; yield; }
     const c = text.charCodeAt(i);
 
     if (c === 10 || c === 13) {                                          // 줄바꿈: \r\n, \n, \r
@@ -537,7 +546,7 @@ async function scanAsync(text, kind) {
   for (;;) {
     const r = g.next();
     if (r.done) return r.value;
-    if (performance.now() - t > 24) { await pause(); t = performance.now(); }
+    if (performance.now() - t > 6) { await pause(); t = performance.now(); }
   }
 }
 
@@ -792,6 +801,75 @@ function decode(bytes, enc) {
   catch (e) { return { text: new TextDecoder(enc).decode(bytes), warn: true }; }
 }
 
+/* 원본 파일은 File 그대로 작업자에 전달한다. 재해석할 때는 처음 읽은 바이트를 쓴다. */
+async function analyze(job, scan) {
+  if (job.omit) {
+    const src = omitPlan(job.text, job.token);
+    if (src) src.scan = await scan(src.text, job.kind);
+    return src;
+  }
+  const bytes = job.bytes || new Uint8Array(await job.file.arrayBuffer());
+  const sn = job.bytes ? {} : sniff(bytes);
+  if (sn.binary) return sn;
+  const encoding = job.encoding || sn.encoding || 'utf-8';
+  const { text, warn } = decode(bytes, encoding);
+  let hint = '';
+  if (warn && encoding === 'utf-8') {
+    try { new TextDecoder('euc-kr', { fatal: true }).decode(bytes); hint = 'EUC-KR'; } catch (e) { /* 추천할 인코딩 없음 */ }
+  }
+  const index = await scan(text, job.kind);
+  const lineCount = text.length ? lineOf(index, text.length - 1) : 0;
+  const checkedToken = text.includes(job.token) ? null : job.token;
+  return { bytes, encoding, text, warn, hint, scan: index, lineCount, checkedToken };
+}
+
+return { analyze, scanSync, scanAsync, kindOf, splitRanges, splitFile, splitGuide, messageText,
+  findData, omitPlan, NO_OMIT, MIN_BODY, MAX_FILE_BYTES, PREVIEW_MAX, ENCODINGS, extOf };
+}
+
+const { analyze, scanSync, scanAsync, kindOf, splitRanges, splitFile, splitGuide, messageText,
+  findData, omitPlan, NO_OMIT, MIN_BODY, MAX_FILE_BYTES, PREVIEW_MAX, ENCODINGS, extOf } = parcelEngine();
+
+/* 단일 HTML로 오프라인 실행. 작업자와 화면이 같은 분할 규칙을 사용한다. */
+function runWorker() {
+  const engine = parcelEngine();
+  self.onmessage = async ({ data }) => {
+    let result;
+    try { result = await engine.analyze(data, engine.scanSync); }
+    catch (error) { self.postMessage({ error: String(error) }); return; }
+    const buffers = result && result.scan ? Object.values(result.scan).map((a) => a.buffer) : [];
+    if (result && result.bytes) buffers.push(result.bytes.buffer);
+    if (result && result.ns) buffers.push(result.ns.buffer, result.ne.buffer);
+    self.postMessage(result, buffers);
+  };
+}
+
+// enqueue가 한 번에 한 작업만 실행하므로 작업자를 하나만 유지한다.
+let worker, workerBlocked = false;
+async function processFile(job) {
+  if (!workerBlocked && typeof Worker !== 'undefined') {
+    try {
+      if (!worker) {
+        const code = "'use strict';\n" + parcelEngine.toString() + "\n(" + runWorker.toString() + ")();";
+        const url = URL.createObjectURL(new Blob([code], { type: 'text/javascript' }));
+        try { worker = new Worker(url); } finally { URL.revokeObjectURL(url); }
+      }
+      const reply = await new Promise((resolve, reject) => {
+        worker.onmessage = ({ data }) => resolve(data);
+        worker.onerror = worker.onmessageerror = reject;
+        worker.postMessage(job);
+      });
+      if (reply && reply.error) return Promise.reject(new Error(reply.error));
+      return reply;
+    } catch (error) {
+      if (worker) worker.terminate();
+      worker = null;
+      workerBlocked = true;
+    }
+  }
+  return analyze(job, scanAsync);
+}
+
 /* ════════ 2. 상태 ════════ */
 
 const DEFAULT_INTRO = `지금부터 여러 파일의 내용을 여러 메시지로 나누어 보냅니다. 아래 규칙을 따라 주세요.
@@ -827,39 +905,36 @@ const state = {
 
 function parseLimit(raw) {
   const t = String(raw).trim().replace(/,/g, '');
-  if (!/^\d+$/.test(t) || Number(t) < 1) return { error: '최대 글자 수에는 1 이상의 정수만 넣을 수 있습니다. 예: 10000' };
+  if (!/^\d+$/.test(t) || Number(t) < 1) return { error: '최대 글자 수에는 1 이상의 정수만 넣을 수 있습니다. 예: 100000' };
   const value = Number(t);
   if (!Number.isSafeInteger(value)) return { error: '최대 글자 수가 너무 큽니다.' };
   return { value };
 }
 
-/* 원문에 우연히 같은 구분 표시가 들어 있으면 표시를 새로 만든다. */
-function ensureToken() {
-  while (state.files.some((f) => f.text.includes(state.token))) state.token = newToken();
-}
-
-/* 파일에서 실제로 나눌 문자열. 데이터 생략이 꺼져 있으면 원문 그대로다. */
-const sentValid = (f) => f.sent && f.sent.token === state.token && f.sent.rev === f.rev;
-function sentBase(f) {
-  const o = omitPlan(f.text, state.token);
-  return Object.assign(o || { text: f.text, scan: f.scan, ...NO_OMIT }, { token: state.token, rev: f.rev });
-}
-function sentOf(f) {
-  if (!state.omit) return { text: f.text, scan: f.scan, ...NO_OMIT };
-  if (!sentValid(f)) { const x = sentBase(f); if (!x.scan) x.scan = scanSync(x.text, f.kind); f.sent = x; }
-  return f.sent;
-}
-async function prepareSent() {                                          // 큰 파일도 화면이 멈추지 않도록 미리 준비한다
-  if (!state.omit) return;
-  ensureToken();
-  for (const f of state.files) {
-    if (sentValid(f)) continue;
-    const x = sentBase(f);
-    if (!x.scan) x.scan = await scanAsync(x.text, f.kind);
-    f.sent = x;
-    await pause();
+/* 새 파일·인코딩 변경만 다시 검사한다. 준비가 끝날 때까지 기존 목록은 그대로 둔다. */
+async function prepareSources(files, omit) {
+  let token = state.token;
+  for (;;) {
+    let collision = false;
+    for (const f of files) {
+      if (f.checkedToken === token) continue;
+      if (f.text.includes(token)) { collision = true; break; }
+      f.checkedToken = token;
+    }
+    if (!collision) break;
+    token = newToken();
   }
+  if (omit) {
+    for (const f of files) {
+      if (f.sent && f.sent.token === token) continue;
+      const src = await processFile({ omit: true, text: f.text, kind: f.kind, token });
+      f.sent = { ...(src || original(f)), token };
+    }
+  }
+  return token;
 }
+const original = (f) => ({ text: f.text, scan: f.scan, ...NO_OMIT });
+const planKey = (f, limit) => [f.rev, limit, state.omit, state.token].join('/');
 const omitTotal = (chunks) => chunks.reduce((a, c) => { a.n += c.omits; a.chars += c.omitChars; return a; }, { n: 0, chars: 0 });
 
 /* 안내 메시지를 만들고 전체 전달 순서를 조립한다. */
@@ -892,7 +967,7 @@ function assemble(limit, chunkLists) {
 }
 
 function applyPlan(limit, chunkLists, plan) {
-  state.files.forEach((f, i) => { f.chunks = chunkLists[i]; });
+  state.files.forEach((f, i) => { f.chunks = chunkLists[i]; f.planKey = planKey(f, limit); });
   state.limit = limit;
   state.guides = plan.guides;
   state.msgs = plan.msgs;
@@ -927,10 +1002,10 @@ function rebuild(fromButton, motion) {
   }
   const limit = fromButton ? p.value : (state.limit || (p.error ? 0 : p.value));   // 파일 작업은 이미 적용된 기준을 유지한다
   if (!limit) { clearPlan(); renderAll(); updateLimitNote(); return false; }
-  ensureToken();
   let need = 0, plan = null;
   const lists = state.files.map((f) => {
-    const r = splitFile(f, sentOf(f), limit, state.token);
+    if (f.chunks && f.planKey === planKey(f, limit)) return f.chunks;
+    const r = splitFile(f, state.omit ? f.sent : original(f), limit, state.token);
     if (r.need) need = Math.max(need, r.need);
     return r.chunks || [];
   });
@@ -1089,8 +1164,11 @@ const taskBox = el('div', { class: 'editor' },
   el('label', { for: 'taskText', text: '작업 요청 (마지막 안내에 붙습니다)' }),
   el('textarea', { id: 'taskText', rows: '2', placeholder: '예: 위 코드에서 로그인 오류의 원인을 찾아 수정해 줘' }));
 taskBox.querySelector('textarea').addEventListener('input', (e) => { state.task = e.target.value; scheduleGuides(); });
-let guideTimer = 0;
-function scheduleGuides() { clearTimeout(guideTimer); guideTimer = setTimeout(rebuildGuides, 250); }
+let guideFrame = null;
+function scheduleGuides() {
+  if (guideFrame !== null) return;
+  guideFrame = requestAnimationFrame(() => { guideFrame = null; rebuildGuides(); });
+}
 
 function guideGroup(type) {
   const open = state.editing[type];
@@ -1108,22 +1186,31 @@ function guideGroup(type) {
 function renderGuideRows(type) {
   const ul = $('rows-' + type);
   if (!ul) return;
-  for (const li of ul.children) rowOf.delete(li._m.key);
+  for (const li of ul.children) if (li._m) rowOf.delete(li._m.key);
   const msgs = state.guides[type];
   ul.replaceChildren(...msgs.map(makeRow));
   if (!msgs.length) ul.append(el('li', { class: 'gnote', text: '안내문이 비어 있어 보내지 않습니다.' }));
   ul.closest('.group').querySelector('.gcount').textContent = msgs.length ? `메시지 ${nf(msgs.length)}개` : '';
 }
 
+const rowsByChunks = new WeakMap();
 function fileGroup(f, i) {
   const folded = state.folded.has(f.uid), last = state.files.length - 1;
   const enc = el('select', { 'aria-label': f.label + ' 인코딩', title: '인코딩을 바꿔 다시 읽기' },
     ...ENCODINGS.map(([v, t]) => el('option', { value: v, text: t })));
   enc.value = f.encoding;
   const prog = el('span', { class: 'gprog num' });
-  const rows = el('ul', { class: 'rows', hidden: folded });
-  if (f.chunks) rows.append(...f.chunks.map(makeRow));
-  else rows.append(el('li', { class: 'gnote', text: '아직 나누지 않았습니다. 최대 글자 수를 확인한 뒤 ‘분할하기’를 누르세요.' }));
+  let rows = rowsByChunks.get(f.chunks);
+  if (rows) {
+    for (const li of rows.children) rowOf.set(li._m.key, li);
+  } else {
+    rows = el('ul', { class: 'rows' });
+    if (f.chunks) {
+      for (const m of f.chunks) rows.append(makeRow(m));
+      rowsByChunks.set(f.chunks, rows);
+    } else rows.append(el('li', { class: 'gnote', text: '아직 나누지 않았습니다. 최대 글자 수를 확인한 뒤 ‘분할하기’를 누르세요.' }));
+  }
+  rows.hidden = folded;
   groupOf.set(f.uid, { prog, rows });
   return el('li', { class: 'group', 'data-uid': f.uid },
     el('div', { class: 'ghead' },
@@ -1408,9 +1495,12 @@ list.addEventListener('change', (e) => {
   if (!f) return;
   enqueue(async () => {
     setBusy(`${f.label}을(를) ${sel.value.toUpperCase()}로 다시 읽는 중`);
-    f.encoding = sel.value;
-    await loadText(f);
-    await prepareSent();
+    const data = await processFile({ bytes: f.bytes, encoding: sel.value, kind: f.kind, token: state.token });
+    const updated = { ...f, ...data, rev: f.rev + 1, sent: null, chunks: null };
+    const token = await prepareSources(state.files.map((x) => x === f ? updated : x), state.omit);
+    if (!state.files.includes(f)) return;
+    state.token = token;
+    Object.assign(f, updated);
     rebuild(false, () => printIn(list.querySelector(`.group[data-uid="${f.uid}"]`)));
   });
 });
@@ -1440,11 +1530,13 @@ $('copyNext').addEventListener('click', async () => {
 $('split').addEventListener('click', () => rebuild(true, printIn));
 $('omit').checked = false;                                                // 새로고침 때 브라우저가 이전 선택을 되살리지 않게 한다
 $('omit').addEventListener('change', (e) => {
-  state.omit = e.target.checked;
-  if (!state.files.length) return;
+  const omit = e.target.checked;
+  if (!state.files.length) { state.omit = omit; return; }
   enqueue(async () => {
-    setBusy(state.omit ? '생략할 데이터를 찾는 중' : '원문 그대로 다시 나누는 중');
-    await prepareSent();
+    setBusy(omit ? '생략할 데이터를 찾는 중' : '원문 그대로 다시 나누는 중');
+    const token = await prepareSources([...state.files], omit);
+    state.token = token;
+    state.omit = omit;
     if (!rebuild(false, printIn)) return;
     const o = omitTotal(state.files.flatMap((f) => f.chunks));
     toast(!state.omit ? '데이터 생략을 껐습니다. 원문 그대로 보냅니다.' : o.n ? `데이터 ${nf(o.n)}곳(${nf(o.chars)}자)을 생략했습니다.` : '생략할 데이터가 없습니다.');
@@ -1472,50 +1564,46 @@ $('noticeClose').addEventListener('click', () => { state.notices = []; renderNot
 /* ── 파일 추가 ── */
 let chain = Promise.resolve();
 function enqueue(job) {
-  chain = chain.then(job).catch((e) => {
+  const batch = state.files;
+  chain = chain.then(() => { if (batch === state.files) return job(); }).catch((e) => {
     console.error(e);
     state.notices.push(['처리 오류', e && e.message ? e.message : String(e)]);
     renderNotices();
   }).then(() => setBusy(''));
   return chain;
 }
-async function loadText(f) {
-  const d = decode(f.bytes, f.encoding);
-  f.text = d.text; f.warn = d.warn; f.hint = '';
-  if (d.warn && f.encoding === 'utf-8') {
-    try { new TextDecoder('euc-kr', { fatal: true }).decode(f.bytes); f.hint = 'EUC-KR'; } catch (e) { /* 추천할 인코딩 없음 */ }
-  }
-  f.scan = await scanAsync(f.text, f.kind);
-  f.lineCount = f.text.length ? lineOf(f.scan, f.text.length - 1) : 0;
-  f.rev++;
-}
-function uniqueLabel(name) {
+function uniqueLabel(name, used) {
   const clean = name.replace(/[\u0000-\u001f\u007f]/g, ' ');
-  const used = new Set(state.files.map((f) => f.label));
-  if (!used.has(clean)) return clean;
-  for (let k = 2; ; k++) if (!used.has(`${clean} (${k})`)) return `${clean} (${k})`;
+  let label = clean;
+  for (let k = 2; used.has(label); k++) label = `${clean} (${k})`;
+  used.add(label);
+  return label;
 }
 async function addFiles(files) {
+  const current = state.files, added = [];
+  const used = new Set(current.map((f) => f.label));
   let k = 0;
   for (const file of files) {
+    if (current !== state.files) return;
     setBusy(`읽는 중 ${++k}/${files.length}: ${file.name}`);
-    await pause();
     try {
       if (file.size > MAX_FILE_BYTES) { state.notices.push([file.name, `파일이 ${MAX_FILE_BYTES / 1048576}MB보다 커서 제외했습니다.`]); continue; }
-      const bytes = new Uint8Array(await file.arrayBuffer());
-      const sn = sniff(bytes);
-      if (sn.binary) { state.notices.push([file.name, '텍스트 파일이 아니어서 제외했습니다(이미지·실행 파일 같은 바이너리 형식).']); continue; }
-      const f = { uid: ++state.uid, rev: 0, name: file.name, label: uniqueLabel(file.name), ext: extOf(file.name), kind: kindOf(file.name),
-        bytes, encoding: sn.encoding || 'utf-8', warn: false, hint: '', text: '', scan: null, lineCount: 0, chunks: null };
-      await loadText(f);
-      state.files.push(f);
+      const kind = kindOf(file.name);
+      const data = await processFile({ file, kind, token: state.token });
+      if (current !== state.files) return;
+      if (data.binary) { state.notices.push([file.name, '텍스트 파일이 아니어서 제외했습니다(이미지·실행 파일 같은 바이너리 형식).']); continue; }
+      added.push({ uid: ++state.uid, rev: 1, name: file.name, label: uniqueLabel(file.name, used),
+        ext: extOf(file.name), kind, ...data, chunks: null });
     } catch (e) {
+      if (current !== state.files) return;
       state.notices.push([file.name, '읽지 못해 제외했습니다(폴더이거나 접근할 수 없는 파일).']);
     }
   }
   setBusy('나누는 중');
-  await pause();
-  await prepareSent();
+  const token = await prepareSources(current.concat(added), state.omit);
+  if (current !== state.files) return;
+  state.token = token;
+  current.push(...added);
   rebuild(false, printIn);
 }
 const queueAdd = (files) => { if (files.length) enqueue(() => addFiles(files)); };
